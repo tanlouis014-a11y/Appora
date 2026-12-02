@@ -293,7 +293,21 @@ const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const okUrl=u=>typeof u==='string'&&/^https:\/\/[^\s"'<>]+$/.test(u);
 const S={apps:DEFAULTS.map(a=>({...a,status:'live',history:[]})),installs:{},ratings:{},reports:{},me:null,owner:false,canWrite:false,live:false,db:null,user:null,names:{}};
-S.acct=null;S.dbState='wait';
+S.acct=null;S.dbState='wait';S.mode=((window.claude&&typeof window.claude.use==='function')||/claude/i.test(location.hostname))?'claude':'sb';S.counts=null;S.mineSet=null;
+const SB_URL='https://ncnmwogozluiqhhttspq.supabase.co',SB_KEY='sb_publishable_wD6k_02ketLAsk17b-uxzw_UbQtYEq9';
+let SB_TOKEN=null;try{SB_TOKEN=localStorage.getItem('appora_token')}catch(e){}
+async function rpc(fn,args){
+  const r=await fetch(SB_URL+'/rest/v1/rpc/'+fn,{method:'POST',headers:{apikey:SB_KEY,'Content-Type':'application/json'},body:JSON.stringify(args||{})});
+  if(!r.ok)throw new Error('rpc '+fn+' '+r.status);const t=await r.text();return t?JSON.parse(t):null;
+}
+async function sbLoad(){
+  const d=await rpc('ap_store',{p_token:SB_TOKEN});
+  S.apps=(Array.isArray(d.apps)?d.apps:[]).filter(a=>a&&typeof a.name==='string');
+  S.counts=d.counts||{};S.mineSet=new Set(Array.isArray(d.mine)?d.mine:[]);
+  const rt={};for(const x of (d.ratings||[])){(rt[x.n]=rt[x.n]||{})[x.a]={s:x.s,t:x.t,u:x.u,at:x.at}}S.ratings=rt;
+  const rp={};for(const x of (d.reports||[])){(rp[x.n]=rp[x.n]||{items:[]}).items.push({app:x.app,why:x.why,u:x.u,at:x.at})}S.reports=rp;
+  S.owner=isDev();S.live=true;$('#note').textContent='';render();
+}
 try{const s=JSON.parse(localStorage.getItem('appora_session')||'null');if(s&&/^[a-z0-9_]{3,16}$/.test(s.name))S.acct={name:s.name,display:String(s.display||s.name).slice(0,16)}}catch(e){}
 const isDev=()=>!!S.acct&&S.acct.name==='louis';
 let tab='All',q='',sort='trend',localGot=[];
@@ -301,8 +315,8 @@ try{localGot=JSON.parse(localStorage.getItem('appora_got')||'[]')}catch(e){}
 const saveLocal=()=>{try{localStorage.setItem('appora_got',JSON.stringify(localGot))}catch(e){}};
 
 const visible=()=>S.apps.filter(a=>a.status!=='hidden'||S.owner);
-const dlCount=id=>S.live?Object.values(S.installs).filter(m=>m&&m[id]).length:0;
-const mine=id=>S.live&&S.me?!!(S.installs[S.me]||{})[id]:localGot.includes(id);
+const dlCount=id=>!S.live?0:S.counts?(+S.counts[id]||0):Object.values(S.installs).filter(m=>m&&m[id]).length;
+const mine=id=>S.mineSet&&S.acct?S.mineSet.has(id):S.live&&S.me&&S.mode==='claude'?!!(S.installs[S.me]||{})[id]:localGot.includes(id);
 function rateInfo(id){const r=[];for(const [uid,m] of Object.entries(S.ratings)){const x=m&&m[id];if(x&&x.s>=1&&x.s<=5)r.push({uid,...x})}const avg=r.length?r.reduce((t,x)=>t+x.s,0)/r.length:0;return{list:r.sort((a,b)=>(b.at||0)-(a.at||0)),avg,n:r.length}}
 const starTxt=v=>'★★★★★'.slice(0,Math.round(v))+'☆☆☆☆☆'.slice(0,5-Math.round(v));
 const dl='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>';
@@ -376,7 +390,8 @@ const close=()=>{$('#sheet').classList.remove('on');openId=null};
 
 /* ---------- Writes ---------- */
 async function markInstalled(id){
-  if(S.live&&S.me&&S.canWrite){const cur={...(S.installs[S.me]||{})};if(cur[id])return;cur[id]=Date.now();
+  if(S.mode==='sb'&&S.acct&&SB_TOKEN){if(S.mineSet&&S.mineSet.has(id))return;try{await rpc('ap_install',{p_token:SB_TOKEN,p_app:id});setTimeout(()=>sbLoad().catch(()=>{}),500)}catch(e){}return}
+  if(S.mode==='claude'&&S.live&&S.me&&S.canWrite){const cur={...(S.installs[S.me]||{})};if(cur[id])return;cur[id]=Date.now();
     try{await S.db.doc('installs/'+S.me).set({apps:cur})}catch(e){}}
   else if(!localGot.includes(id)){localGot.push(id);saveLocal();setTimeout(render,400)}
 }
@@ -384,11 +399,13 @@ async function saveReview(){
   const m=$('#rvMsg');if(!myStars){m.className='msg bad';m.textContent='Pick 1 to 5 stars first.';return}
   const cur={...(S.ratings[S.me]||{})};cur[openId]={s:myStars,t:$('#rvText').value.trim().slice(0,500),u:S.acct.display,at:Date.now()};
   m.className='msg';m.textContent='Saving…';
-  try{await S.db.doc('ratings/'+S.me).set({apps:cur});m.className='msg good';m.textContent='Thanks! Your review is posted.'}
+  try{if(S.mode==='sb'){const ok=await rpc('ap_rate',{p_token:SB_TOKEN,p_app:openId,p_stars:myStars,p_body:cur[openId].t});if(!ok)throw 0;await sbLoad()}else await S.db.doc('ratings/'+S.me).set({apps:cur});
+    const m2=$('#rvMsg')||m;m2.className='msg good';m2.textContent='Thanks! Your review is posted.'}
   catch(e){m.className='msg bad';m.textContent='Could not save your review. Try again.'}
 }
 async function sendReport(){
   const m=$('#repMsg');m.className='msg';m.textContent='Sending…';
+  if(S.mode==='sb'){try{const ok=await rpc('ap_report',{p_token:SB_TOKEN,p_app:openId,p_why:$('#repWhy').value});if(!ok)throw 0;m.className='msg good';m.textContent='Report sent to the developer. Thank you.'}catch(e){m.className='msg bad';m.textContent='Could not send the report.'}return}
   try{const ref=S.db.doc('reports/'+S.me),snap=await ref.get();const items=snap.exists&&Array.isArray(snap.data().items)?snap.data().items.slice(-19):[];
     items.push({app:openId,why:$('#repWhy').value,u:S.acct.display,at:Date.now()});await ref.set({items});m.className='msg good';m.textContent='Report sent to the developer. Thank you.'}
   catch(e){m.className='msg bad';m.textContent='Could not send the report.'}
@@ -428,7 +445,7 @@ function devRender(){
   }
   const keepForm=dtab==='form'&&$('#dbox').querySelector('#fName');
   if(keepForm)return;
-  $('#dbox').innerHTML=`<button class="x" data-dclose aria-label="Close">×</button><div class="bh"><div><h4>Developer portal</h4><small>Only the Louis account can see this.${S.owner?'':' Changes only save from Louis\'s own Claude account.'}</small></div></div>
+  $('#dbox').innerHTML=`<button class="x" data-dclose aria-label="Close">×</button><div class="bh"><div><h4>Developer portal</h4><small>Only the Louis account can see this.${S.mode==='claude'&&!S.owner?' Changes only save from Louis\'s own Claude account.':''}</small></div></div>
   <div class="dtabs"><button class="tab" aria-pressed="${dtab==='apps'}" data-tab2="apps">My apps</button><button class="tab" aria-pressed="${dtab==='form'}" data-new>${editing&&dtab==='form'?'Edit app':'New app'}</button><button class="tab" aria-pressed="${dtab==='reports'}" data-tab2="reports">Reports${nRep?' ('+nRep+')':''}</button></div>
   <div class="bb">${body}</div>`;
   if(dtab==='form')bindForm();
@@ -481,12 +498,20 @@ async function saveApp(){
   if(!editing){form.id=(form.name.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'').slice(0,24)||'app')+'-'+now.toString(36).slice(-4);form.order=S.apps.reduce((t,x)=>Math.max(t,x.order||0),0)+1;form.status='live';form.history=[];form.created=now}
   form.updated=now;m.className='msg';m.textContent='Saving…';
   const doc={...form};if(!doc.img)delete doc.img;
-  try{await S.db.doc('apps/'+form.id).set(doc);m.className='msg good';m.textContent='Saved. It is in the store now.';editing=null;setTimeout(()=>{dtab='apps';$('#dbox').innerHTML='';devRender()},700)}
+  try{await putApp(form.id,doc);m.className='msg good';m.textContent='Saved. It is in the store now.';editing=null;setTimeout(()=>{dtab='apps';$('#dbox').innerHTML='';devRender()},700)}
   catch(e){m.className='msg bad';m.textContent='Could not save. Try again.'}
+}
+async function putApp(id,doc){
+  if(S.mode==='sb'){const ok=await rpc('ap_dev_save',{p_token:SB_TOKEN,p_id:id,p_data:doc});if(!ok)throw new Error('not allowed');await sbLoad();return}
+  await S.db.doc('apps/'+id).set(doc);
+}
+async function delApp(id){
+  if(S.mode==='sb'){const ok=await rpc('ap_dev_delete',{p_token:SB_TOKEN,p_id:id});if(!ok)throw new Error('not allowed');await sbLoad();return}
+  await S.db.doc('apps/'+id).delete();
 }
 async function patchApp(id,fn){
   const a=S.apps.find(x=>x.id===id);if(!a)return;const d=JSON.parse(JSON.stringify(a));fn(d);
-  try{await S.db.doc('apps/'+id).set(d)}catch(e){}
+  try{await putApp(id,d)}catch(e){}
 }
 
 /* ---------- Events ---------- */
@@ -509,7 +534,7 @@ document.addEventListener('click',e=>{
   const icb=t.closest('[data-ic]');if(icb){readForm();form.icon=icb.dataset.ic;delete form.img;$('#dbox').innerHTML='';devRender();return}
   if(t.closest('[data-noimg]')){readForm();delete form.img;$('#dbox').innerHTML='';devRender();return}
   if(t.closest('[data-saveapp]')){saveApp();return}
-  if(t.closest('[data-delapp]')){const b=t.closest('[data-delapp]');if(b.dataset.sure){S.db.doc('apps/'+editing).delete().then(()=>{editing=null;dtab='apps';$('#dbox').innerHTML='';devRender()}).catch(()=>{});}else{b.dataset.sure=1;b.textContent='Tap again to delete'}return}
+  if(t.closest('[data-delapp]')){const b=t.closest('[data-delapp]');if(b.dataset.sure){delApp(editing).then(()=>{editing=null;dtab='apps';$('#dbox').innerHTML='';devRender()}).catch(()=>{});}else{b.dataset.sure=1;b.textContent='Tap again to delete'}return}
   const up=t.closest('[data-update]');if(up){vmsg='';editing=up.dataset.update;dtab='versions';$('#dbox').innerHTML='';devRender();return}
   const pv=t.closest('[data-pubver]');if(pv){pubVersion(pv.dataset.pubver);return}
   const rb=t.closest('[data-roll]');if(rb){const i=+rb.dataset.roll;patchApp(editing,d=>{const h=d.history[i];d.history.splice(i,1);d.history.push({v:d.version,url:d.url,notes:d.notes,at:d.updated||Date.now()});d.version=h.v;d.url=h.url||d.url;d.notes='Rolled back to version '+h.v+'. '+(h.notes||'');d.updated=Date.now()});return}
@@ -517,7 +542,7 @@ document.addEventListener('click',e=>{
   const ft=t.closest('[data-feat]');if(ft){const id=ft.dataset.feat;const on=!S.apps.find(x=>x.id===id).featured;
     (async()=>{if(on)for(const o of S.apps.filter(x=>x.featured&&x.id!==id))await patchApp(o.id,d=>{d.featured=false});await patchApp(id,d=>{d.featured=on})})();return}
   const u=t.closest('[data-up]');if(u){const xs=S.apps.slice().sort((a,b)=>(a.order||99)-(b.order||99)),i=xs.findIndex(x=>x.id===u.dataset.up);if(i>0){const A=xs[i],B=xs[i-1],oa=A.order||i+1,ob=B.order||i;(async()=>{await patchApp(A.id,d=>{d.order=ob});await patchApp(B.id,d=>{d.order=oa})})()}return}
-  if(t.closest('[data-clearrep]')){(async()=>{for(const uid of Object.keys(S.reports))try{await S.db.doc('reports/'+uid).set({items:[]})}catch(e){}})();return}
+  if(t.closest('[data-clearrep]')){(async()=>{if(S.mode==='sb'){try{await rpc('ap_dev_clear_reports',{p_token:SB_TOKEN});await sbLoad()}catch(e){}return}for(const uid of Object.keys(S.reports))try{await S.db.doc('reports/'+uid).set({items:[]})}catch(e){}})();return}
 });
 async function pubVersion(id){
   const a=S.apps.find(x=>x.id===id),v=$('#nvV').value.trim(),u=$('#nvU').value.trim(),n=$('#nvN').value.trim(),m=$('#nvMsg');
@@ -573,11 +598,14 @@ function setMode(m){
 function showAuth(){setMode('in');$('#auth').hidden=false;if(S.dbState==='off'){$('#aMsg').className='msg';$('#aMsg').textContent='Accounts only work when Appora is opened on Claude. You can continue as a guest.'}setTimeout(()=>$('#aUser').focus(),50)}
 function hideAuth(){$('#auth').hidden=true}
 function setAccount(name,display){
-  S.acct={name,display};try{localStorage.setItem('appora_session',JSON.stringify(S.acct))}catch(e){}
+  S.acct={name,display};if(S.mode==='sb')S.me=name;try{localStorage.setItem('appora_session',JSON.stringify(S.acct))}catch(e){}
   hideAuth();acctUI();render();
 }
-function signOut(){S.acct=null;try{localStorage.removeItem('appora_session')}catch(e){}acctUI();render();showAuth()}
+function signOut(){if(S.mode==='sb'&&SB_TOKEN){rpc('ap_logout',{p_token:SB_TOKEN}).catch(()=>{});SB_TOKEN=null;try{localStorage.removeItem('appora_token')}catch(e){}S.mineSet=null;sbLoad().catch(()=>{})}S.acct=null;try{localStorage.removeItem('appora_session')}catch(e){}acctUI();render();showAuth()}
 async function verifySession(){
+  if(S.mode==='sb'){if(!S.acct)return;let ok=null;try{ok=SB_TOKEN?await rpc('ap_me',{p_token:SB_TOKEN}):null}catch(e){return}
+    if(ok&&ok.name){S.me=ok.name;S.acct={name:ok.name,display:ok.display};acctUI();return}
+    S.acct=null;try{localStorage.removeItem('appora_session');localStorage.removeItem('appora_token')}catch(e){}SB_TOKEN=null;acctUI();render();if(!document.getElementById('splash'))showAuth();return}
   if(!S.acct||!S.db)return;
   try{const d=await S.db.doc('usernames/'+S.acct.name).get();if(!d.exists){S.acct=null;try{localStorage.removeItem('appora_session')}catch(e){}acctUI();render();if(!document.getElementById('splash'))showAuth()}}catch(e){}
 }
@@ -594,6 +622,15 @@ async function submitAuth(e){
   const raw=$('#aUser').value.trim(),name=raw.toLowerCase(),pw=$('#aPass').value;
   if(S.dbState!=='on'){m.textContent=S.dbState==='off'?'Accounts only work when Appora is opened on Claude.':'Still connecting… try again in a few seconds.';return}
   if(!/^[A-Za-z0-9_]{3,16}$/.test(raw)){m.textContent='Username: 3 to 16 letters, numbers or _.';return}
+  if(S.mode==='sb'){
+    if(amode==='up'){if(pw.length<6){m.textContent='Password needs at least 6 characters.';return}if(pw!==$('#aConf').value){m.textContent='The two passwords are different.';return}}
+    go.disabled=true;m.className='msg';m.textContent=amode==='up'?'Creating your account…':'Signing in…';
+    try{const r=await rpc(amode==='up'?'ap_signup':'ap_login',{p_user:raw,p_pass:pw});
+      if(r&&r.token){SB_TOKEN=r.token;try{localStorage.setItem('appora_token',r.token)}catch(e){}$('#aPass').value='';$('#aConf').value='';setAccount(r.name,r.display);sbLoad().catch(()=>{})}
+      else{m.className='msg bad';const er=r&&r.error;m.textContent=er==='taken'?'That username is taken. Pick another one.':er==='locked'?'Too many wrong tries. Wait '+(r.wait||60)+' seconds.':er==='name'?'Username: 3 to 16 letters, numbers or _.':er==='pass'?'Password needs 6 to 64 characters.':'Wrong username or password.'}}
+    catch(err){m.className='msg bad';m.textContent='Could not reach the server. Check your internet and try again.'}
+    go.disabled=false;return;
+  }
   if(amode==='in'){
     const left=lockLeft();if(left){m.textContent='Too many wrong tries. Wait '+left+' seconds.';return}
     go.disabled=true;m.className='msg';m.textContent='Signing in…';
@@ -633,6 +670,14 @@ render();
 
 /* ---------- Shared database ---------- */
 (async()=>{
+  if(S.mode==='sb'){
+    S.dbState='on';S.canWrite=true;if(S.acct)S.me=S.acct.name;acctUI();
+    const timer=setTimeout(()=>{if(!S.live)$('#note').textContent='Still connecting to the store… showing the built-in list for now.'},10000);
+    try{await sbLoad();clearTimeout(timer)}catch(e){clearTimeout(timer);$('#note').textContent='Could not reach the store server. Showing the built-in list.'}
+    verifySession();
+    setInterval(()=>{if(!document.hidden)sbLoad().catch(()=>{})},60000);
+    return;
+  }
   const db=await (window.claude?.use?.('db')??Promise.resolve(null)).catch(()=>null);
   const user=await (window.claude?.use?.('user')??Promise.resolve(null)).catch(()=>null);
   if(!db){S.dbState='off';$('#note').textContent='Offline mode: accounts, reviews and download counts work when Appora is opened on Claude.';return}
